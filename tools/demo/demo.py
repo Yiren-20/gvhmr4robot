@@ -21,6 +21,8 @@ from hmr4d.utils.video_io_utils import (
 from hmr4d.utils.vis.cv2_utils import draw_bbx_xyxy_on_image_batch, draw_coco17_skeleton_batch
 
 from hmr4d.utils.preproc import Tracker, Extractor, VitPoseExtractor, SimpleVO
+from hmr4d.utils.preproc.external_kp import load_kp2d, get_bbx_xyxy_from_kp2d
+from hmr4d.utils.preproc.mask_bbox import get_bbx_xyxy_from_mask_video
 
 from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy, estimate_K, convert_K_to_K4, create_camera_sensor
 from hmr4d.utils.geo_transform import compute_cam_angvel
@@ -40,6 +42,31 @@ def parse_args_to_cfg():
     # Put all args to cfg
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", type=str, default="inputs/demo/dance_3.mp4")
+    parser.add_argument(
+        "--video_mask",
+        type=str,
+        default=None,
+        help="Optional mask video for bbox extraction. Useful when YOLO cannot detect the subject.",
+    )
+    parser.add_argument(
+        "--kp2d_path",
+        type=str,
+        default=None,
+        help="Optional external 2D keypoints in .pt/.pth/.npy with shape (L,17,3).",
+    )
+    parser.add_argument("--mask_thr", type=int, default=10, help="Foreground threshold for mask video.")
+    parser.add_argument("--mask_min_area", type=int, default=64, help="Minimum foreground area for a valid bbox.")
+    parser.add_argument(
+        "--kp2d_conf_thr",
+        type=float,
+        default=0.1,
+        help="Visibility threshold used when deriving bbox from external keypoints.",
+    )
+    parser.add_argument(
+        "--skip_vitfeat",
+        action="store_true",
+        help="If true, skip HMR2 image features and use zero features instead.",
+    )
     parser.add_argument("--output_root", type=str, default=None, help="by default to outputs/demo")
     parser.add_argument("-s", "--static_cam", action="store_true", help="If true, skip DPVO")
     parser.add_argument("--use_dpvo", action="store_true", help="If true, use DPVO. By default not using DPVO.")
@@ -57,9 +84,22 @@ def parse_args_to_cfg():
     # Input
     video_path = Path(args.video)
     assert video_path.exists(), f"Video not found at {video_path}"
+    video_mask_path = None
+    if args.video_mask is not None:
+        video_mask_path = Path(args.video_mask)
+        assert video_mask_path.exists(), f"Mask video not found at {video_mask_path}"
+    kp2d_path = None
+    if args.kp2d_path is not None:
+        kp2d_path = Path(args.kp2d_path)
+        assert kp2d_path.exists(), f"Keypoint file not found at {kp2d_path}"
     length, width, height = get_video_lwh(video_path)
     Log.info(f"[Input]: {video_path}")
     Log.info(f"(L, W, H) = ({length}, {width}, {height})")
+    if video_mask_path is not None:
+        mask_length, mask_width, mask_height = get_video_lwh(video_mask_path)
+        assert mask_length == length, "Mask video length must match input video length"
+        assert mask_width == width and mask_height == height, "Mask video resolution must match input video"
+        Log.info(f"[Input Mask]: {video_mask_path}")
     # Cfg
     with initialize_config_module(version_base="1.3", config_module=f"hmr4d.configs"):
         overrides = [
@@ -76,6 +116,12 @@ def parse_args_to_cfg():
             overrides.append(f"output_root={args.output_root}")
         register_store_gvhmr()
         cfg = compose(config_name="demo", overrides=overrides)
+    cfg.mask_video_path = str(video_mask_path) if video_mask_path is not None else None
+    cfg.kp2d_path = str(kp2d_path) if kp2d_path is not None else None
+    cfg.mask_thr = args.mask_thr
+    cfg.mask_min_area = args.mask_min_area
+    cfg.kp2d_conf_thr = args.kp2d_conf_thr
+    cfg.skip_vitfeat = args.skip_vitfeat
 
     # Output
     Log.info(f"[Output Dir]: {cfg.output_dir}")
@@ -106,11 +152,24 @@ def run_preprocess(cfg):
 
     # Get bbx tracking result
     if not Path(paths.bbx).exists():
-        tracker = Tracker()
-        bbx_xyxy = tracker.get_one_track(video_path).float()  # (L, 4)
+        if cfg.mask_video_path is not None:
+            Log.info(f"[Preprocess] bbox from mask video {cfg.mask_video_path}")
+            bbx_xyxy = get_bbx_xyxy_from_mask_video(
+                cfg.mask_video_path,
+                mask_thr=cfg.mask_thr,
+                min_area=cfg.mask_min_area,
+            ).float()
+        elif cfg.kp2d_path is not None:
+            Log.info(f"[Preprocess] bbox from external keypoints {cfg.kp2d_path}")
+            kp2d = load_kp2d(cfg.kp2d_path)
+            bbx_xyxy = get_bbx_xyxy_from_kp2d(kp2d, conf_thr=cfg.kp2d_conf_thr).float()
+        else:
+            tracker = Tracker()
+            bbx_xyxy = tracker.get_one_track(video_path).float()  # (L, 4)
         bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()  # (L, 3) apply aspect ratio and enlarge
         torch.save({"bbx_xyxy": bbx_xyxy, "bbx_xys": bbx_xys}, paths.bbx)
-        del tracker
+        if cfg.mask_video_path is None and cfg.kp2d_path is None:
+            del tracker
     else:
         bbx_xys = torch.load(paths.bbx)["bbx_xys"]
         Log.info(f"[Preprocess] bbx (xyxy, xys) from {paths.bbx}")
@@ -122,10 +181,15 @@ def run_preprocess(cfg):
 
     # Get VitPose
     if not Path(paths.vitpose).exists():
-        vitpose_extractor = VitPoseExtractor()
-        vitpose = vitpose_extractor.extract(video_path, bbx_xys)
-        torch.save(vitpose, paths.vitpose)
-        del vitpose_extractor
+        if cfg.kp2d_path is not None:
+            Log.info(f"[Preprocess] external keypoints from {cfg.kp2d_path}")
+            vitpose = load_kp2d(cfg.kp2d_path)
+            torch.save(vitpose, paths.vitpose)
+        else:
+            vitpose_extractor = VitPoseExtractor()
+            vitpose = vitpose_extractor.extract(video_path, bbx_xys)
+            torch.save(vitpose, paths.vitpose)
+            del vitpose_extractor
     else:
         vitpose = torch.load(paths.vitpose)
         Log.info(f"[Preprocess] vitpose from {paths.vitpose}")
@@ -136,10 +200,16 @@ def run_preprocess(cfg):
 
     # Get vit features
     if not Path(paths.vit_features).exists():
-        extractor = Extractor()
-        vit_features = extractor.extract_video_features(video_path, bbx_xys)
-        torch.save(vit_features, paths.vit_features)
-        del extractor
+        if cfg.skip_vitfeat:
+            Log.info("[Preprocess] skip HMR2 features, use zero image features")
+            length = get_video_lwh(video_path)[0]
+            vit_features = torch.zeros((length, 1024), dtype=torch.float32)
+            torch.save(vit_features, paths.vit_features)
+        else:
+            extractor = Extractor()
+            vit_features = extractor.extract_video_features(video_path, bbx_xys)
+            torch.save(vit_features, paths.vit_features)
+            del extractor
     else:
         Log.info(f"[Preprocess] vit_features from {paths.vit_features}")
 
